@@ -22,9 +22,6 @@ func TestDefault(t *testing.T) {
 	if cfg.Approval.Provider != "auto_deny" {
 		t.Errorf("want auto_deny, got %s", cfg.Approval.Provider)
 	}
-	if len(cfg.Approval.Whitelist) == 0 {
-		t.Error("want non-empty default whitelist")
-	}
 }
 
 func TestLoad_OverridesDefaults(t *testing.T) {
@@ -34,8 +31,7 @@ func TestLoad_OverridesDefaults(t *testing.T) {
 [session]
 idle_timeout_minutes = 10
 [approval]
-provider = "auto_deny"
-whitelist = ["ls"]
+provider = "auto_allow"
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -47,9 +43,12 @@ whitelist = ["ls"]
 	if cfg.Session.IdleTimeoutMinutes != 10 {
 		t.Errorf("want 10, got %d", cfg.Session.IdleTimeoutMinutes)
 	}
-	// unset fields keep defaults
-	if len(cfg.Approval.Whitelist) != 1 {
-		t.Errorf("want [ls], got %v", cfg.Approval.Whitelist)
+	if cfg.Approval.Provider != "auto_allow" {
+		t.Errorf("want auto_allow, got %s", cfg.Approval.Provider)
+	}
+	// Unset fields keep defaults.
+	if cfg.Approval.Webhook.TimeoutAction != "deny" {
+		t.Errorf("want default timeout action deny, got %s", cfg.Approval.Webhook.TimeoutAction)
 	}
 }
 

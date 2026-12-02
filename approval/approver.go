@@ -54,7 +54,7 @@ func NewApprover(cfg Config) Approver {
 				action = "allowed"
 			}
 			slog.Warn("webhook approval provider has no effect in stdio mode",
-				"non_whitelisted_commands_will_be", action)
+				"commands_will_be", action)
 		}
 		return &WebhookApprover{
 			pending:   make(map[string]*pendingRequest),

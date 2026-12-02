@@ -72,9 +72,6 @@ max_output_bytes          = 262144
 
 [approval]
 provider  = "auto_deny"
-whitelist = ["ls", "pwd", "cat", "echo", "grep", "find",
-             "wc", "head", "tail", "ps", "df", "du",
-             "uname", "whoami", "env", "cd"]
 
 [approval.webhook]
 timeout_seconds = 300   # how long to wait for an external decision
@@ -89,16 +86,13 @@ victoria_logs_url = ""    # e.g. "http://victoria:9428"
 
 ## Approval
 
-Every `exec` call goes through an approval gate before execution:
-
-- **Whitelisted commands** run immediately.
-- **Everything else** is passed to the configured approval provider.
+Every `exec` call sends the complete command and its context directly to the configured approval provider before execution. The provider decides whether to allow it. Approval requests and decisions are recorded in the audit log, including provider failures; a provider failure prevents execution.
 
 | Provider | Behavior |
 |----------|----------|
-| `auto_deny` (default) | Deny all non-whitelisted commands immediately. Safe for unattended use. |
-| `auto_allow` | Allow all non-whitelisted commands immediately. Use only in trusted environments. |
-| `webhook` | Hold non-whitelisted commands for external review via HTTP long polling. |
+| `auto_deny` (default) | Deny all commands immediately. |
+| `auto_allow` | Allow all commands immediately. Use only in trusted environments. |
+| `webhook` | Hold every command for external review via HTTP long polling. |
 
 ### Webhook Provider
 
@@ -136,7 +130,7 @@ Returns `200` on success, `404` if the ID is unknown or already timed out, `400`
 
 **Timeout behaviour:** if no decision arrives within `timeout_seconds`, the command is treated according to `timeout_action` (`"deny"` or `"allow"`).
 
-**stdio mode:** the webhook provider cannot receive decisions in stdio mode. Non-whitelisted commands immediately follow `timeout_action` and a warning is logged at startup. Use `auto_deny` or `auto_allow` in stdio mode instead.
+**stdio mode:** the webhook provider cannot receive decisions in stdio mode. All commands immediately follow `timeout_action` and a warning is logged at startup. Use `auto_deny` or `auto_allow` in stdio mode instead.
 
 ```toml
 [approval]

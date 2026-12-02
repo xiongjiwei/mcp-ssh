@@ -15,7 +15,7 @@ func NewServer(tools *Tools) *server.MCPServer {
 
 	s.AddTool(
 		mcp.NewTool("exec",
-			mcp.WithDescription(fmt.Sprintf("Execute a shell command on a remote host. Call `open` first. Each call starts a fresh Bash on the existing SSH connection. Shell state such as cd and export does not carry over; use a single call for commands that need shared state. Stderr is merged into stdout. Commands not on the approved whitelist go through approval, which may block up to %ds (server-configured timeout).", tools.cfg.Approval.Webhook.TimeoutSeconds)),
+			mcp.WithDescription(fmt.Sprintf("Execute a shell command on a remote host. Call `open` first. Each call starts a fresh Bash on the existing SSH connection. Shell state such as cd and export does not carry over; use a single call for commands that need shared state. Stderr is merged into stdout. Every command is sent to the configured approval provider before execution. Webhook approval may block up to %ds (server-configured timeout).", tools.cfg.Approval.Webhook.TimeoutSeconds)),
 			mcp.WithString("host", mcp.Required(), mcp.Description("Remote host (must match an open session)")),
 			mcp.WithString("command", mcp.Required(), mcp.Description("Shell command to execute")),
 			mcp.WithString("description", mcp.Description("Brief description of what this command is intended to do (shown to approvers and recorded in the audit log)")),

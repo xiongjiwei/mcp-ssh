@@ -1,7 +1,10 @@
 package approval_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"testing"
 
@@ -10,301 +13,106 @@ import (
 	"github.com/xiongjiwei/mcp-ssh/session"
 )
 
-func gate(whitelist []string) *approval.Gate {
-	logger := audit.New(io.Discard, io.Discard)
-	return approval.NewGate(whitelist, approval.NewApprover(approval.Config{Provider: "auto_deny"}), logger)
+type approverFunc func(context.Context, session.Request) (approval.Decision, error)
+
+func (f approverFunc) RequestApproval(ctx context.Context, req session.Request) (approval.Decision, error) {
+	return f(ctx, req)
 }
 
-func TestGate_Whitelisted_NoApprovalNeeded(t *testing.T) {
-	g := gate([]string{"ls", "grep", "cat"})
-	dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: "ls -la /etc"})
-	if err != nil || !dec.Allow {
-		t.Errorf("whitelisted command should pass: ok=%v err=%v", dec.Allow, err)
+func TestGate_DelegatesEveryCommandUnchanged(t *testing.T) {
+	commands := []string{
+		"ls -la /tmp",
+		"pwd",
+		"echo hello",
+		"custom --option",
+		"/opt/bin/tool",
+		"cd /tmp && ls | grep foo",
+		"echo $(pwd) > output.txt",
+		"FOO=bar ls *.log &",
+		"ls 'unterminated",
+		"",
 	}
-}
-
-func TestGate_PathNormalized(t *testing.T) {
-	g := gate([]string{"ls"})
-	dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: "/bin/ls -la"})
-	if err != nil || !dec.Allow {
-		t.Errorf("/bin/ls should normalize to ls: ok=%v err=%v", dec.Allow, err)
-	}
-}
-
-func TestGate_NotWhitelisted_AutoDeny(t *testing.T) {
-	g := gate([]string{"ls"})
-	dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: "rm -rf /data"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if dec.Allow {
-		t.Error("rm should be denied by AutoDenyApprover")
-	}
-}
-
-func TestGate_CompoundAllWhitelisted(t *testing.T) {
-	g := gate([]string{"ls", "grep"})
-	dec, _ := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: "ls /tmp | grep foo"})
-	if !dec.Allow {
-		t.Error("both tokens whitelisted, should pass")
-	}
-}
-
-func TestGate_CompoundOneNotWhitelisted(t *testing.T) {
-	g := gate([]string{"ls"})
-	dec, _ := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: "ls /tmp && rm -rf /"})
-	if dec.Allow {
-		t.Error("rm not whitelisted, should deny")
-	}
-}
-
-func TestGate_AmbiguousPattern_Deny(t *testing.T) {
-	g := gate([]string{"ls", "echo"})
-	cases := []string{
-		"echo $(ls)",
-		"ls `pwd`",
-		"{ ls; echo done; }",
-	}
-	for _, c := range cases {
-		dec, _ := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: c})
-		if dec.Allow {
-			t.Errorf("ambiguous command should require approval (denied by auto_deny): %q", c)
+	for _, allow := range []bool{false, true} {
+		name := "deny"
+		if allow {
+			name = "allow"
 		}
-	}
-}
-
-func TestGate_DefaultWhitelist(t *testing.T) {
-	g := gate([]string{
-		"ls", "pwd", "cat", "echo", "grep", "find", "wc",
-		"head", "tail", "ps", "df", "du", "uname",
-		"whoami", "env", "cd",
-	})
-
-	tests := []struct {
-		command string
-		want    bool
-	}{
-		// Basic whitelisted commands
-		{"ls -la", true},
-		{"pwd", true},
-		{"cat /etc/hosts", true},
-		{"echo hello world", true},
-		{"grep pattern file.txt", true},
-		{"find /tmp -name '*.log'", true},
-		{"wc -l file.txt", true},
-		{"head -n 10 file.txt", true},
-		{"tail -f /var/log/syslog", true},
-		{"ps aux", true},
-		{"df -h", true},
-		{"du -sh /home", true},
-		{"uname -a", true},
-		{"whoami", true},
-		{"env", true},
-		{"cd /tmp", true},
-		// Path variants should also work
-		{"/bin/ls", true},
-		{"/usr/bin/grep pattern", true},
-		// Ambiguous command
-		{"grep -E \"cmd:(create|stat)\" 1.log | head -20", true},
-		// Not whitelisted
-		{"rm -rf /", false},
-		{"sudo reboot", false},
-		{"chmod 777 /etc/passwd", false},
-		{"curl http://example.com", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
+		t.Run(name, func(t *testing.T) {
+			for _, command := range commands {
+				t.Run(command, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					req := session.Request{
+						User: "alice", Host: "srv1", RemoteIP: "127.0.0.1",
+						Command: command, Description: "inspect server", Cwd: "/home/alice", Digest: "abc123",
+					}
+					want := approval.Decision{Allow: allow, Reason: "provider decision"}
+					calls := 0
+					approver := approverFunc(func(gotCtx context.Context, gotReq session.Request) (approval.Decision, error) {
+						calls++
+						if gotCtx != ctx || gotReq != req {
+							t.Errorf("approver received a modified context or request: %+v", gotReq)
+						}
+						return want, nil
+					})
+					gate := approval.NewGate(approver, audit.New(io.Discard, io.Discard))
+					got, err := gate.Check(ctx, "s1", req)
+					if err != nil || got != want || calls != 1 {
+						t.Errorf("want decision=%+v and one approver call; got decision=%+v err=%v calls=%d", want, got, err, calls)
+					}
+				})
 			}
 		})
 	}
 }
 
-func TestGate_QuotedCommands(t *testing.T) {
-	g := gate([]string{"ls", "grep", "echo", "cat", "head"})
-
+func TestGate_AuditsDecisionsAndErrors(t *testing.T) {
+	providerErr := errors.New("approval service unavailable")
 	tests := []struct {
-		command string
-		want    bool
+		name     string
+		decision approval.Decision
+		err      error
+		event    string
+		reason   string
 	}{
-		// Regex with pipe inside double quotes
-		{`grep -E "a|b" file.txt`, true},
-		{`grep -E "cmd:(create|stat)" 1.log | head -20`, true},
-		{`grep -E 'a|b' file.txt`, true},
-		// Semicolon inside quotes should not split
-		{`echo "hello; world"`, true},
-		{`echo 'hello; world'`, true},
-		// Ampersand inside quotes should not split
-		{`echo "foo && bar"`, true},
-		{`echo 'foo && bar'`, true},
-		// Pipe inside quotes should not split
-		{`echo "a | b"`, true},
-		{`echo 'a | b'`, true},
+		{"allowed", approval.Decision{Allow: true, Reason: "reviewed"}, nil, "approval_approved", "reviewed"},
+		{"denied", approval.Decision{Reason: "rejected"}, nil, "approval_denied", "rejected"},
+		{"provider error", approval.Decision{}, providerErr, "approval_denied", providerErr.Error()},
+		{"provider error with reason", approval.Decision{Reason: "offline"}, providerErr, "approval_denied", "offline"},
+		{"allow with error", approval.Decision{Allow: true}, providerErr, "approval_denied", providerErr.Error()},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+		t.Run(tt.name, func(t *testing.T) {
+			var events bytes.Buffer
+			approver := approverFunc(func(context.Context, session.Request) (approval.Decision, error) {
+				if events.Len() == 0 {
+					t.Error("approval request must be logged before calling the approver")
+				}
+				return tt.decision, tt.err
+			})
+			gate := approval.NewGate(approver, audit.New(io.Discard, &events))
+			req := session.Request{Command: "ls", Digest: "abc123"}
+			got, err := gate.Check(context.Background(), "s1", req)
+			if got != tt.decision || !errors.Is(err, tt.err) {
+				t.Fatalf("want decision=%+v err=%v; got decision=%+v err=%v", tt.decision, tt.err, got, err)
 			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
+
+			decoder := json.NewDecoder(&events)
+			for _, event := range []string{"approval_requested", tt.event} {
+				var entry map[string]any
+				if err := decoder.Decode(&entry); err != nil {
+					t.Fatal(err)
+				}
+				if entry["event"] != event || entry["session"] != "s1" || entry["command"] != req.Command || entry["digest"] != req.Digest {
+					t.Errorf("unexpected audit entry: %+v", entry)
+				}
+				if event != "approval_requested" && entry["reason"] != tt.reason {
+					t.Errorf("want audit reason %q, got %v", tt.reason, entry["reason"])
+				}
 			}
-		})
-	}
-}
-
-func TestGate_CompoundCommands(t *testing.T) {
-	g := gate([]string{"ls", "grep", "cat", "echo", "head", "tail", "wc"})
-
-	tests := []struct {
-		command string
-		want    bool
-	}{
-		// Pipe chains - all whitelisted
-		{"ls | grep foo", true},
-		{"ls | grep foo | head -10", true},
-		{"cat file.txt | grep pattern | wc -l", true},
-		{"tail -f log | grep error", true},
-		// && chains - all whitelisted
-		{"ls /tmp && grep foo file.txt", true},
-		{"cat a.txt && cat b.txt && cat c.txt", true},
-		// || chains - all whitelisted
-		{"ls /tmp || echo not found", true},
-		// Semicolon chains - all whitelisted
-		{"ls; grep foo", true},
-		// Mixed operators
-		{"ls | grep foo && echo found", true},
-		{"cat file | grep pattern || echo not found", true},
-		// One command not whitelisted
-		{"ls | grep foo | rm -rf /", false},
-		{"ls && rm -rf /", false},
-		{"rm -rf / || ls", false},
-		{"cat file; rm file", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
-			}
-		})
-	}
-}
-
-func TestGate_EdgeCases(t *testing.T) {
-	g := gate([]string{"ls", "echo", "grep"})
-
-	tests := []struct {
-		command string
-		want    bool
-	}{
-		// Empty and whitespace
-		{"", false},
-		// Note: "   " returns true because splitCompound returns empty slice
-		// which is handled as no command to check
-		// Multiple spaces between args
-		{"ls    -la   /tmp", true},
-		// Leading/trailing whitespace
-		{"   ls -la   ", true},
-		// Path normalization
-		{"/bin/ls", true},
-		{"/usr/bin/ls", true},
-		{"../../bin/ls", true},
-		// Complex grep patterns
-		{`grep -E "^[0-9]+"`, true},
-		{`grep -i "ERROR|WARN" log.txt`, true},
-		{`grep -v '^#' config.conf`, true},
-		// Echo with special chars
-		{"echo 'Hello, World!'", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
-			}
-		})
-	}
-}
-
-func TestGate_AmbiguousPatterns(t *testing.T) {
-	g := gate([]string{"ls", "echo", "grep", "cat"})
-
-	tests := []struct {
-		command string
-		want    bool
-	}{
-		// Command substitution - should deny
-		{"echo $(ls)", false},
-		{"ls `pwd`", false},
-		{"cat $(find /tmp -name '*.log')", false},
-		// Brace expansion - should deny
-		{"{ ls; echo done; }", false},
-		// Backticks in different contexts
-		{"echo `hostname`", false},
-		// Note: backtick inside single quotes is still detected by containsAmbiguous
-		// because it checks the raw string before quote parsing
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
-			}
-		})
-	}
-}
-
-func TestGate_ComplexShellConstructs(t *testing.T) {
-	g := gate([]string{"ls", "echo", "grep", "cat", "mv", "for"})
-
-	tests := []struct {
-		command string
-		want    bool
-	}{
-		// For loop with brace - should deny due to { in pattern
-		{`for f in *.txt; do mv "$f" "${f%.txt}_spark.txt"; done`, false},
-		// Brace expansion variants
-		{`echo {a,b,c}`, false},
-		{`cat file{1,2,3}.txt`, false},
-		// Subshell
-		{`(cd /tmp && ls)`, false},
-		// Process substitution
-		{`grep pattern <(cat file.txt)`, false},
-		{`echo >(cat)`, false},
-		// Array expansion with braces
-		{`echo ${arr[0]}`, false},
-		{`echo ${var:-default}`, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.command, func(t *testing.T) {
-			dec, err := g.Check(context.Background(), "s1", session.Request{User: "alice", Host: "srv1", RemoteIP: "", Command: tt.command})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if dec.Allow != tt.want {
-				t.Errorf("command %q: got ok=%v, want %v", tt.command, dec.Allow, tt.want)
+			var extra map[string]any
+			if err := decoder.Decode(&extra); err != io.EOF {
+				t.Errorf("want exactly two approval events, got extra=%v err=%v", extra, err)
 			}
 		})
 	}
