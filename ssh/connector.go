@@ -1,136 +1,177 @@
 package ssh
 
 import (
-	"crypto/rand"
-	"encoding/hex"
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
-	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Connector wraps a persistent shell process with stdin/stdout pipes.
-// No PTY is used — output is clean (no echo, no ANSI escapes, no \r\n).
 type Connector struct {
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	stdout   io.ReadCloser
-	sentinel string
+	sshBin     string
+	target     string
+	socket     string
+	master     *exec.Cmd
+	masterDone chan struct{}
+	masterErr  error
+	closeOnce  sync.Once
+	closeErr   error
 }
 
-// New launches a persistent shell via pipes, with stderr merged into stdout.
-// Both local and remote paths use "bash --norc --noprofile" to suppress rc
-// files, aliases, and motd/banner noise for clean, AI-friendly output.
-// For local testing (host==""): sshBin -c "bash --norc --noprofile"
-// For remote hosts: ssh ... user@host "bash --norc --noprofile"
 func New(sshBin, host, user string, connectTimeout time.Duration) (*Connector, error) {
-	var cmd *exec.Cmd
+	conn := &Connector{sshBin: sshBin}
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
 	if host == "" {
-		cmd = exec.Command(sshBin, "-c", "bash --norc --noprofile")
-	} else {
-		target := user + "@" + host
-		args := []string{
-			"-o", "StrictHostKeyChecking=no",
-			"-o", "UserKnownHostsFile=/dev/null",
-			"-o", "LogLevel=QUIET",
-			"-T",
-			target,
-			"bash --norc --noprofile",
+		if err := conn.command(ctx, ":").Run(); err != nil {
+			return nil, fmt.Errorf("start local bash: %w", err)
 		}
-		cmd = exec.Command(sshBin, args...)
+		return conn, nil
 	}
-
-	stdin, err := cmd.StdinPipe()
+	conn.target = host
+	if user != "" {
+		conn.target = user + "@" + host
+	}
+	dir, err := os.MkdirTemp("/tmp", "mcp-ssh-")
 	if err != nil {
-		return nil, fmt.Errorf("stdin pipe: %w", err)
+		return nil, fmt.Errorf("create SSH control directory: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stdout pipe: %w", err)
+	conn.socket = filepath.Join(dir, "control")
+	conn.master = exec.Command(sshBin, "-N", "-T", "-S", conn.socket,
+		"-o", "IgnoreUnknown=ForkAfterAuthentication",
+		"-o", "ControlMaster=yes", "-o", "ControlPersist=no", "-o", "RemoteCommand=none",
+		"-o", "ForkAfterAuthentication=no",
+		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "--", conn.target)
+	diagnostics := limitedOutput{remaining: 4096}
+	conn.master.Stderr = &diagnostics
+	conn.master.WaitDelay = time.Second
+	if err := conn.master.Start(); err != nil {
+		os.RemoveAll(dir)
+		return nil, fmt.Errorf("start SSH connection: %w", err)
 	}
-	// After StdoutPipe(), cmd.Stdout holds the pipe's write end.
-	// Point stderr to the same pipe so all output comes through one reader.
-	cmd.Stderr = cmd.Stdout
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start: %w", err)
-	}
-
-	sentinel, err := generateSentinel()
-	if err != nil {
-		cmd.Process.Kill()
-		return nil, fmt.Errorf("sentinel: %w", err)
-	}
-
-	c := &Connector{
-		cmd:      cmd,
-		stdin:    stdin,
-		stdout:   stdout,
-		sentinel: sentinel,
-	}
-
-	// Verify the remote shell is alive before returning.
-	if err := c.waitForReady(connectTimeout); err != nil {
-		cmd.Process.Kill()
+	conn.masterDone = make(chan struct{})
+	go func() {
+		conn.masterErr = conn.master.Wait()
+		close(conn.masterDone)
+	}()
+	if err := conn.waitForMaster(ctx); err != nil {
+		conn.Close()
+		if detail := strings.TrimSpace(diagnostics.buffer.String()); detail != "" {
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
 		return nil, err
 	}
-
-	return c, nil
+	if output, code, err := conn.Run(ctx, ":", 4096); err != nil || code != 0 {
+		conn.Close()
+		if err != nil {
+			return nil, fmt.Errorf("start remote bash: %w", err)
+		}
+		return nil, fmt.Errorf("start remote bash: exit %d: %s", code, strings.TrimSpace(output))
+	}
+	return conn, nil
 }
 
-func (c *Connector) Sentinel() string      { return c.sentinel }
-func (c *Connector) Stdin() io.WriteCloser  { return c.stdin }
-func (c *Connector) Stdout() io.ReadCloser  { return c.stdout }
-
-func (c *Connector) Close() error {
-	c.stdin.Close()
-	if c.cmd.Process != nil {
-		c.cmd.Process.Kill()
-	}
-	return c.cmd.Wait()
-}
-
-// waitForReady sends an echo-sentinel command via stdin, then reads stdout
-// until the sentinel appears, confirming the shell is alive and ready.
-func (c *Connector) waitForReady(timeout time.Duration) error {
-	initCmd := fmt.Sprintf("echo '%s'\n", c.sentinel)
-	if _, err := io.WriteString(c.stdin, initCmd); err != nil {
-		return fmt.Errorf("write init: %w", err)
-	}
-
-	ch := make(chan error, 1)
-	go func() {
-		var buf []byte
-		tmp := make([]byte, 4096)
-		for {
-			n, err := c.stdout.Read(tmp)
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
-				if strings.Contains(string(buf), c.sentinel) {
-					ch <- nil
-					return
-				}
-			}
-			if err != nil {
-				ch <- fmt.Errorf("shell not ready: %w", err)
-				return
+func (c *Connector) waitForMaster(ctx context.Context) error {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(c.socket); err == nil {
+			check := exec.CommandContext(ctx, c.sshBin, "-S", c.socket, "-O", "check", "--", c.target)
+			if check.Run() == nil && c.Alive() {
+				return nil
 			}
 		}
-	}()
-
-	select {
-	case err := <-ch:
-		return err
-	case <-time.After(timeout):
-		return fmt.Errorf("connect timeout: shell not ready within %s", timeout)
+		select {
+		case <-c.masterDone:
+			if c.masterErr != nil {
+				return fmt.Errorf("SSH connection exited before it was ready: %w", c.masterErr)
+			}
+			return errors.New("SSH connection exited before it was ready")
+		case <-ctx.Done():
+			return fmt.Errorf("wait for SSH connection: %w", ctx.Err())
+		case <-ticker.C:
+		}
 	}
 }
 
-func generateSentinel() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
+func (c *Connector) Alive() bool {
+	select {
+	case <-c.masterDone:
+		return false
+	default:
+		return true
 	}
-	return "mcpssh_" + hex.EncodeToString(b), nil
+}
+
+func (c *Connector) command(ctx context.Context, script string) *exec.Cmd {
+	if c.target == "" {
+		return exec.CommandContext(ctx, c.sshBin, "--norc", "--noprofile", "-c", script)
+	}
+	quoted := "'" + strings.ReplaceAll(script, "'", "'\\''") + "'"
+	return exec.CommandContext(ctx, c.sshBin, "-T", "-S", c.socket,
+		"-o", "IgnoreUnknown=SessionType,ForkAfterAuthentication", "-o", "ClearAllForwardings=yes",
+		"-o", "ControlMaster=no", "-o", "ControlPersist=no", "-o", "RemoteCommand=none",
+		"-o", "SessionType=default", "-o", "ForkAfterAuthentication=no", "-o", "ProxyCommand=false",
+		"--", c.target, "bash --norc --noprofile -c "+quoted)
+}
+
+func (c *Connector) Run(ctx context.Context, script string, maxOutput int) (string, int, error) {
+	if !c.Alive() {
+		return "", 1, errors.New("SSH connection is closed")
+	}
+	output := limitedOutput{remaining: max(0, maxOutput)}
+	cmd := c.command(ctx, script)
+	cmd.Stdout, cmd.Stderr = &output, &output
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	text := output.buffer.String()
+	if output.truncated {
+		text += "[truncated]"
+	}
+	if ctx.Err() != nil {
+		return text, 1, ctx.Err()
+	}
+	if err == nil {
+		return text, 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
+		if c.target != "" && exitErr.ExitCode() == 255 {
+			return text, 255, fmt.Errorf("SSH command failed: %w: %s", err, strings.TrimSpace(text))
+		}
+		return text, exitErr.ExitCode(), nil
+	}
+	return text, 1, err
+}
+
+func (c *Connector) Close() error {
+	if c.master == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		c.master.Process.Kill()
+		<-c.masterDone
+		c.closeErr = os.RemoveAll(filepath.Dir(c.socket))
+	})
+	return c.closeErr
+}
+
+type limitedOutput struct {
+	buffer    bytes.Buffer
+	remaining int
+	truncated bool
+}
+
+func (out *limitedOutput) Write(data []byte) (int, error) {
+	keep := min(len(data), out.remaining)
+	out.buffer.Write(data[:keep])
+	out.remaining -= keep
+	out.truncated = out.truncated || keep < len(data)
+	return len(data), nil
 }

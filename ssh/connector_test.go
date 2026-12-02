@@ -1,15 +1,15 @@
 package ssh_test
 
 import (
+	"context"
 	"os/exec"
-	"strings"
 	"testing"
 	"time"
 
 	mcpssh "github.com/xiongjiwei/mcp-ssh/ssh"
 )
 
-func TestConnector_ConnectsAndSentinelAppears(t *testing.T) {
+func TestConnector_RunsLocalCommand(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
@@ -19,10 +19,10 @@ func TestConnector_ConnectsAndSentinelAppears(t *testing.T) {
 	}
 	defer conn.Close()
 
-	if conn.Sentinel() == "" {
-		t.Error("sentinel must be non-empty")
-	}
-	if !strings.HasPrefix(conn.Sentinel(), "mcpssh_") {
-		t.Errorf("sentinel wrong prefix: %s", conn.Sentinel())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	output, code, err := conn.Run(ctx, `printf 'stdout'; printf 'stderr' >&2; exit 3 # trailing comment`, 4096)
+	if output != "stdoutstderr" || code != 3 || err != nil {
+		t.Errorf("got output=%q, code=%d, err=%v", output, code, err)
 	}
 }

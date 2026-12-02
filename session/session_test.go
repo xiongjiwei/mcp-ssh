@@ -1,7 +1,11 @@
 package session_test
 
 import (
+	"context"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -42,28 +46,52 @@ func TestSession_ExitCodeCaptured(t *testing.T) {
 	s := newTestSession(t)
 	defer s.Close()
 
-	_, code, err := s.Exec("bash -c 'exit 3'", 10*time.Second)
+	out, code, err := s.Exec("printf 'EXIT_CODE:99'; exit 3 # comment", 10*time.Second)
 	if err != nil {
 		t.Fatalf("exec: %v", err)
 	}
 	if code != 3 {
 		t.Errorf("want exit 3, got %d", code)
 	}
+	if out != "EXIT_CODE:99" {
+		t.Errorf("want unchanged output, got %q", out)
+	}
 }
 
-func TestSession_StatePersistedAcrossCalls(t *testing.T) {
+func TestSession_StateIsolatedAcrossCalls(t *testing.T) {
+	s := newTestSession(t)
+	defer s.Close()
+	t.Setenv("MCP_SSH_TEST_STATE", "original")
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("child", 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	command := `printf '%s:%s' "${PWD##*/}" "$MCP_SSH_TEST_STATE"`
+	out, code, err := s.Exec("cd child && export MCP_SSH_TEST_STATE=changed && "+command, 5*time.Second)
+	if err != nil || code != 0 || out != "child:changed" {
+		t.Fatalf("state within call: output=%q, code=%d, err=%v", out, code, err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, code, err = s.Exec(command, 5*time.Second)
+	if err != nil || code != 0 || out != filepath.Base(cwd)+":original" {
+		t.Errorf("state across calls: output=%q, code=%d, err=%v", out, code, err)
+	}
+}
+
+func TestSession_TimeoutDoesNotCloseSession(t *testing.T) {
 	s := newTestSession(t)
 	defer s.Close()
 
-	if _, _, err := s.Exec("cd /tmp", 5*time.Second); err != nil {
-		t.Fatalf("cd: %v", err)
+	if _, _, err := s.Exec("exec sleep 5", 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want timeout, got %v", err)
 	}
-	out, _, err := s.Exec("pwd", 5*time.Second)
-	if err != nil {
-		t.Fatalf("pwd: %v", err)
-	}
-	if !strings.Contains(out, "/tmp") {
-		t.Errorf("want /tmp in pwd output, got %q", out)
+	out, code, err := s.Exec("echo ready", 5*time.Second)
+	if err != nil || code != 0 || out != "ready\n" {
+		t.Errorf("next command: output=%q, code=%d, err=%v", out, code, err)
 	}
 }
 

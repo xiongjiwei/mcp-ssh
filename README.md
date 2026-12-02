@@ -1,6 +1,6 @@
 # mcp-ssh
 
-An MCP server that lets AI agents (Claude Code, Cursor, etc.) execute shell commands on remote servers over SSH. It manages persistent, stateful SSH sessions — so `cd`, `export`, and other shell state carry over between commands. Zero install required on the remote side: it uses the system `ssh` binary and honors `~/.ssh/config`.
+An MCP server that lets AI agents (Claude Code, Cursor, etc.) execute shell commands on remote servers over SSH. It reuses a connection via the system OpenSSH client's `ControlMaster` feature and uses `~/.ssh/config` for connection settings. Each `exec` runs in a fresh Bash on the remote host.
 
 ## How it works
 
@@ -46,11 +46,13 @@ In serve mode the server listens at `:7408` by default and registers the MCP han
 | Tool | Description |
 |------|-------------|
 | `open` | Open a persistent SSH session to a host. Params: `host`, `user`. |
-| `exec` | Run a command on an open session. Params: `host`, `command`, `description` (optional), `timeout` (optional). Returns stdout + exit code. Shell state (cd, export) persists between calls. `description` is a brief human-readable summary of the command's intent — shown to approvers and recorded in the audit log. For non-whitelisted commands, the current working directory is queried from the remote session before approval so the approver sees the verified `cwd`. |
+| `exec` | Run a command in a fresh Bash on an open session. Params: `host`, `command`, `description` (optional), `timeout` (optional). Returns combined output and exit code. `description` is shown to approvers and recorded in the audit log. The starting directory is queried before approval. |
 | `close` | Close the SSH session for a host and release resources. |
 | `status` | List all active sessions with idle time and state. |
 
 `exec` does not auto-open a session — call `open` first.
+
+`cd` and `export` apply only within one `exec` call. For example, use `cd /var/log && ls` in one call rather than two. A timeout stops the local wait; it does not guarantee that the remote process has stopped.
 
 ## Configuration
 

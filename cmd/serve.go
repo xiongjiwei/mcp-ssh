@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -42,8 +43,9 @@ var serveCmd = &cobra.Command{
 			wa.RegisterHandlers(mux)
 		}
 
+		httpServer := &http.Server{Handler: mux}
 		httpSrv := server.NewStreamableHTTPServer(mcpSrv,
-			server.WithStreamableHTTPServer(&http.Server{Handler: mux}),
+			server.WithStreamableHTTPServer(httpServer),
 			server.WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
 				id := r.Header.Get("Mcp-Session-Id")
 				ctx = mcpsrv.WithMCPSessionID(ctx, id)
@@ -58,7 +60,13 @@ var serveCmd = &cobra.Command{
 		// (mcp-go's Start() only does this when it creates its own mux internally.)
 		mux.Handle("/mcp", httpSrv)
 
-		return httpSrv.Start(addr)
+		stop := context.AfterFunc(cmd.Context(), func() { httpServer.Close() })
+		defer stop()
+		err := httpSrv.Start(addr)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
 	},
 }
 

@@ -56,8 +56,12 @@ func (sm *Manager) GetOrCreate(mcpSessionID, user, host string) (*Session, error
 	defer sm.mu.Unlock()
 
 	key := sessionKey(mcpSessionID, host)
-	if s, ok := sm.sessions[key]; ok && !s.IsInvalid() {
-		return s, nil
+	if s, ok := sm.sessions[key]; ok {
+		if !s.IsInvalid() {
+			return s, nil
+		}
+		s.Close()
+		delete(sm.sessions, key)
 	}
 
 	timeout := time.Duration(sm.cfg.Session.ConnectTimeoutSeconds) * time.Second
@@ -138,7 +142,7 @@ func (sm *Manager) reap() {
 	timeout := time.Duration(sm.cfg.Session.IdleTimeoutMinutes) * time.Minute
 	now := time.Now()
 	for key, s := range sm.sessions {
-		if now.Sub(s.LastActivity()) > timeout {
+		if !s.IsExecuting() && now.Sub(s.LastActivity()) > timeout {
 			s.Close()
 			delete(sm.sessions, key)
 		}

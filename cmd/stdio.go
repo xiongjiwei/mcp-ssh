@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"context"
+	"os"
+
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
 )
@@ -12,10 +15,10 @@ var stdioCmd = &cobra.Command{
 		return initDeps("stdio")
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runStdio()
+		return runStdio(cmd.Context())
 	},
 }
 
-func runStdio() error {
-	return server.ServeStdio(mcpSrv)
+func runStdio(ctx context.Context) error {
+	return server.NewStdioServer(mcpSrv).Listen(ctx, os.Stdin, os.Stdout)
 }

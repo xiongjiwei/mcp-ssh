@@ -1,18 +1,21 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
 	"github.com/xiongjiwei/mcp-ssh/approval"
 	"github.com/xiongjiwei/mcp-ssh/audit"
 	"github.com/xiongjiwei/mcp-ssh/config"
-	"github.com/xiongjiwei/mcp-ssh/session"
 	mcpsrv "github.com/xiongjiwei/mcp-ssh/mcp"
+	"github.com/xiongjiwei/mcp-ssh/session"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -21,6 +24,7 @@ var (
 	mcpSrv   *server.MCPServer
 	cfg      *config.Config
 	approver approval.Approver
+	sm       *session.Manager
 )
 
 var rootCmd = &cobra.Command{
@@ -31,7 +35,7 @@ var rootCmd = &cobra.Command{
 		if err := initDeps("stdio"); err != nil {
 			return err
 		}
-		return runStdio()
+		return runStdio(cmd.Context())
 	},
 }
 
@@ -43,7 +47,13 @@ func init() {
 
 // Execute is the entry point called from main.
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := rootCmd.ExecuteContext(ctx)
+	stop()
+	if sm != nil {
+		sm.CloseAll()
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }
@@ -66,7 +76,7 @@ func initDeps(transport string) error {
 		return fmt.Errorf("mkdir: %w", err)
 	}
 
-	sm := session.NewManager(cfg, "ssh")
+	sm = session.NewManager(cfg, "ssh")
 	logWriter := &lumberjack.Logger{
 		Filename: filepath.Join(dir, "audit.log"),
 		MaxSize:  cfg.Audit.MaxSizeMB,
